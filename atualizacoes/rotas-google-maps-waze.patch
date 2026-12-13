@@ -1,0 +1,179 @@
+--- a/lib/services/navegacao_service.dart
++++ b/lib/services/navegacao_service.dart
+@@ -1,6 +1,7 @@
+ import 'package:cloud_firestore/cloud_firestore.dart';
+ import 'package:url_launcher/url_launcher.dart';
+ import '../core/errors/ac_failure.dart';
++import 'navegacao_destino.dart';
+ 
+ /// Navegação até um ponto, e estimativa de tempo de viagem.
+ ///
+@@ -19,16 +20,17 @@
+ /// usa uma velocidade média aproximada — é só para dar uma ideia enquanto
+ /// o produtor decide, não para navegação turn-by-turn.
+ class NavegacaoService {
+-  /// Abre o app de navegação instalado (Google Maps, Waze, Apple Maps)
+-  /// com rota até o destino. O sistema operacional decide qual app abrir
+-  /// quando há mais de um instalado — não fixamos um só, para respeitar a
+-  /// preferência de quem já usa outro app de navegação no dia a dia.
+-  Future<ACResult<void>> navegarAte(GeoPoint destino, {String? nomeLocal}) =>
+-      ACResult.guardar(() async {
+-        final uri = Uri.parse(
+-          'https://www.google.com/maps/dir/?api=1'
+-          '&destination=${destino.latitude},${destino.longitude}'
+-          '&travelmode=driving',
++  /// Abre o serviço escolhido com rota para o destino.
++  /// Google Maps permanece como padrão para chamadas já existentes.
++  Future<ACResult<void>> navegarAte(
++    GeoPoint destino, {
++    String? nomeLocal,
++    NavegadorExterno navegador = NavegadorExterno.googleMaps,
++  }) => ACResult.guardar(() async {
++        final uri = linkDeNavegacao(
++          navegador,
++          destino.latitude,
++          destino.longitude,
+         );
+ 
+         final abriu = await launchUrl(uri, mode: LaunchMode.externalApplication);
+--- a/lib/features/mapa/mapa_prestadores_screen.dart
++++ b/lib/features/mapa/mapa_prestadores_screen.dart
+@@ -18,6 +18,7 @@
+ import '../../models/prestador.dart';
+ import '../../routes/rotas.dart';
+ import '../../services/location_service.dart';
++import '../../services/navegacao_destino.dart';
+ import '../../services/navegacao_service.dart';
+ import '../../services/prestador_repository.dart';
+ import '../auth/login_obrigatorio.dart';
+@@ -1855,7 +1856,38 @@
+             'Abrir rota no Google Maps ou Waze',
+             icone: Icons.directions_outlined,
+             aoTocar: () async {
+-              final r = await NavegacaoService().navegarAte(geoPrestador);
++              final navegador = await showModalBottomSheet<NavegadorExterno>(
++                context: context,
++                useSafeArea: true,
++                builder: (sheetContext) => Column(
++                  mainAxisSize: MainAxisSize.min,
++                  children: [
++                    const ListTile(title: Text('Escolha onde abrir a rota')),
++                    ListTile(
++                      leading: const Icon(Icons.map_outlined),
++                      title: const Text('Google Maps'),
++                      onTap: () => Navigator.pop(
++                        sheetContext,
++                        NavegadorExterno.googleMaps,
++                      ),
++                    ),
++                    ListTile(
++                      leading: const Icon(Icons.navigation_outlined),
++                      title: const Text('Waze'),
++                      onTap: () => Navigator.pop(
++                        sheetContext,
++                        NavegadorExterno.waze,
++                      ),
++                    ),
++                    const SizedBox(height: ACGap.lg),
++                  ],
++                ),
++              );
++              if (navegador == null || !context.mounted) return;
++              final r = await NavegacaoService().navegarAte(
++                geoPrestador,
++                navegador: navegador,
++              );
+               if (context.mounted) {
+                 r.quando(ok: (_) {}, erro: (f) => ACSnack.falha(context, f));
+               }
+--- /dev/null
++++ b/lib/services/navegacao_destino.dart
+@@ -0,0 +1,28 @@
++/// Escolha de navegação, sem dependência de SDK ou API de rotas.
++enum NavegadorExterno { googleMaps, waze }
++
++/// Envia somente o destino. O aplicativo externo escolhe a origem.
++Uri linkDeNavegacao(
++  NavegadorExterno navegador,
++  double latitude,
++  double longitude,
++) {
++  if (!latitude.isFinite ||
++      !longitude.isFinite ||
++      latitude.abs() > 90 ||
++      longitude.abs() > 180) {
++    throw ArgumentError('Coordenadas de destino inválidas.');
++  }
++  final coords = '$latitude,$longitude';
++  return switch (navegador) {
++    NavegadorExterno.googleMaps => Uri.https('www.google.com', '/maps/dir/', {
++      'api': '1',
++      'destination': coords,
++      'travelmode': 'driving',
++    }),
++    NavegadorExterno.waze => Uri.https('waze.com', '/ul', {
++      'll': coords,
++      'navigate': 'yes',
++    }),
++  };
++}
+--- /dev/null
++++ b/test/navegacao_destino_offline.dart
+@@ -0,0 +1,57 @@
++import '../lib/services/navegacao_destino.dart';
++
++void check(bool condition, String detail) {
++  if (!condition) throw StateError(detail);
++  print('PASS: $detail');
++}
++
++void main() {
++  const fakeLat = -7.345678, fakeLon = -50.456789;
++  final google = linkDeNavegacao(NavegadorExterno.googleMaps, fakeLat, fakeLon);
++  final waze = linkDeNavegacao(NavegadorExterno.waze, fakeLat, fakeLon);
++  check(
++    google.scheme == 'https' &&
++        google.host == 'www.google.com' &&
++        google.path == '/maps/dir/',
++    'Google Maps usa o destino HTTPS',
++  );
++  check(
++    google.queryParameters['api'] == '1' &&
++        google.queryParameters['destination'] == '-7.345678,-50.456789' &&
++        google.queryParameters['travelmode'] == 'driving',
++    'Google preserva coordenadas fictícias',
++  );
++  check(
++    waze.scheme == 'https' && waze.host == 'waze.com' && waze.path == '/ul',
++    'Waze usa um destino separado em HTTPS',
++  );
++  check(
++    waze.queryParameters['ll'] == '-7.345678,-50.456789' &&
++        waze.queryParameters['navigate'] == 'yes',
++    'Waze preserva coordenadas fictícias',
++  );
++  check(
++    !google.queryParameters.containsKey('origin') &&
++        !waze.queryParameters.containsKey('origin'),
++    'A localização do usuário não é enviada',
++  );
++  check(
++    linkDeNavegacao(NavegadorExterno.waze, 90, -180).queryParameters['ll'] ==
++        '90.0,-180.0',
++    'Limites geográficos são aceitos',
++  );
++  for (final coords in <(double, double)>[
++    (double.nan, 0),
++    (0, double.infinity),
++    (90.1, 0),
++    (0, -180.1),
++  ]) {
++    var rejected = false;
++    try {
++      linkDeNavegacao(NavegadorExterno.googleMaps, coords.$1, coords.$2);
++    } on ArgumentError {
++      rejected = true;
++    }
++    check(rejected, 'Coordenada inválida recusada: $coords');
++  }
++}
